@@ -56,19 +56,29 @@ func SecretByObject(label string, keepAnnotations ...string) cache.ByObject {
 	}
 }
 
+// scopedSecretByObject is SecretByObject limited to the namespaces of scope. A
+// nil scope leaves the informer cluster-wide.
+func scopedSecretByObject(scope *SecretScope, label string, keepAnnotations ...string) cache.ByObject {
+	byObject := SecretByObject(label, keepAnnotations...)
+	byObject.Namespaces = scope.CacheNamespaces()
+	return byObject
+}
+
 // NewSecretMetadataCache builds a cache of its own for Secrets labeled
 // label=true, stripped to metadata, and adds it to the manager so it starts
 // and stops with it. A source.Kind built on it feeds a controller's watch.
 // The manager cache's ByObject takes one label selector per type, and a label
 // selector cannot OR two keys, so a second watched label needs a cache of its
-// own; neither cache then sees the other's Secrets.
-func NewSecretMetadataCache(mgr ctrl.Manager, label string, keepAnnotations ...string) (cache.Cache, error) {
+// own; neither cache then sees the other's Secrets. A non-nil scope limits the
+// cache to the scope's namespaces, so namespaced Roles are enough RBAC for it.
+func NewSecretMetadataCache(mgr ctrl.Manager, scope *SecretScope, label string, keepAnnotations ...string) (cache.Cache, error) {
+	byObject := scopedSecretByObject(scope, label, keepAnnotations...)
 	c, err := cache.New(mgr.GetConfig(), cache.Options{
 		Scheme:     mgr.GetScheme(),
 		Mapper:     mgr.GetRESTMapper(),
 		HTTPClient: mgr.GetHTTPClient(),
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Secret{}: SecretByObject(label, keepAnnotations...),
+			&corev1.Secret{}: byObject,
 		},
 	})
 	if err != nil {

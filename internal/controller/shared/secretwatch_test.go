@@ -94,3 +94,27 @@ func TestStripSecretMetadata(t *testing.T) {
 		}
 	})
 }
+
+// A scope limits a Secret informer to its namespaces and keeps the informer's
+// label selector. A nil scope leaves it cluster-wide.
+func TestScopedSecretByObjectLimitsNamespaces(t *testing.T) {
+	scope, err := ParseSecretNamespaces("a,b", "ctrl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := scopedSecretByObject(scope, testPasswordLabel)
+	for _, ns := range []string{"a", "b", "ctrl"} {
+		if _, ok := scoped.Namespaces[ns]; !ok {
+			t.Errorf("namespace %q is not in the informer's namespaces", ns)
+		}
+	}
+	if len(scoped.Namespaces) != 3 {
+		t.Errorf("informer namespaces = %d, want 3", len(scoped.Namespaces))
+	}
+	if !scoped.Label.Matches(labels.Set{testPasswordLabel: "true"}) || scoped.Label.Matches(labels.Set{}) {
+		t.Error("the scoped informer lost its label selector")
+	}
+	if got := scopedSecretByObject(nil, testPasswordLabel).Namespaces; got != nil {
+		t.Errorf("a nil scope limited the informer to %v", got)
+	}
+}

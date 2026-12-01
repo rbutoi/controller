@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"go.holos.run/controller/internal/keycloak"
 	"go.holos.run/controller/internal/referencegrant"
 )
@@ -187,6 +188,11 @@ func (r *UserReconciler) resolvePassword(ctx context.Context, user *keycloakv1al
 		if apierrors.IsNotFound(err) {
 			message := fmt.Sprintf("password Secret %s/%s does not exist", namespace, ref.Name)
 			result, rerr := r.notReady(ctx, user, ReasonPasswordSecretNotFound, message)
+			return nil, result, rerr
+		}
+		if ctrlshared.IsSecretNamespaceError(err) {
+			message := fmt.Sprintf("password Secret %s/%s cannot be read: %v", namespace, ref.Name, err)
+			result, rerr := r.notReady(ctx, user, ReasonPasswordSecretNotGranted, message)
 			return nil, result, rerr
 		}
 		return nil, ctrl.Result{}, fmt.Errorf("reading password Secret %s/%s: %w", namespace, ref.Name, err)

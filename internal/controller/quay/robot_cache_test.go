@@ -1,11 +1,18 @@
 package quay
 
 import (
+	"context"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 )
 
 func TestRobotSecretCacheSelectsOnlyRobotSecrets(t *testing.T) {
@@ -66,6 +73,75 @@ func TestStripRobotSecretMetadata(t *testing.T) {
 	t.Run("tombstone", func(t *testing.T) {
 		if out, err := stripRobotSecretMetadata("not an object"); err != nil || out != "not an object" {
 			t.Errorf("non-object = %v, %v", out, err)
+		}
+	})
+}
+
+// TestRobotSecretCacheScopedToNamespaces runs the Secret informer the manager
+// builds, with and without --secret-namespaces, against the envtest API
+// server. Scoped, it lists only the labeled Secrets of the listed namespaces.
+func TestRobotSecretCacheScopedToNamespaces(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := t.Context()
+	scoped, other := makeNamespace(ctx, t), makeNamespace(ctx, t)
+	for _, s := range []*corev1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: scoped, Name: "robot", Labels: map[string]string{robotSecretLabel: "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: scoped, Name: "plain"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: other, Name: "robot", Labels: map[string]string{robotSecretLabel: "true"}}},
+	} {
+		if err := shared.k8sClient.Create(ctx, s); err != nil {
+			t.Fatalf("creating Secret: %v", err)
+		}
+	}
+
+	// listed returns the namespace/name of each test Secret the cache lists.
+	listed := func(t *testing.T, namespaces map[string]cache.Config) []string {
+		t.Helper()
+		byObject := RobotSecretCacheByObject()
+		byObject.Namespaces = namespaces
+		c, err := cache.New(shared.cfg, cache.Options{
+			Scheme:   scheme.Scheme,
+			ByObject: map[client.Object]cache.ByObject{&corev1.Secret{}: byObject},
+		})
+		if err != nil {
+			t.Fatalf("building cache: %v", err)
+		}
+		cacheCtx, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		go func() { _ = c.Start(cacheCtx) }()
+		if !c.WaitForCacheSync(cacheCtx) {
+			t.Fatal("cache did not sync")
+		}
+		list := &metav1.PartialObjectMetadataList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "SecretList"})
+		if err := c.List(cacheCtx, list); err != nil {
+			t.Fatalf("listing Secrets from the cache: %v", err)
+		}
+		var got []string
+		for _, item := range list.Items {
+			if item.Namespace == scoped || item.Namespace == other {
+				got = append(got, item.Namespace+"/"+item.Name)
+			}
+		}
+		return got
+	}
+
+	t.Run("unscoped lists the labeled Secrets of every namespace", func(t *testing.T) {
+		if got := listed(t, nil); len(got) != 2 {
+			t.Errorf("listed %v, want the labeled Secret of both namespaces", got)
+		}
+	})
+
+	t.Run("scoped lists only the labeled Secrets of its namespaces", func(t *testing.T) {
+		scope, err := ctrlshared.ParseSecretNamespaces(scoped, scoped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := listed(t, scope.CacheNamespaces())
+		if len(got) != 1 || got[0] != scoped+"/robot" {
+			t.Errorf("listed %v, want only %s/robot", got, scoped)
 		}
 	})
 }

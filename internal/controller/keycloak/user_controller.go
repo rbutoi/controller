@@ -115,6 +115,9 @@ type UserReconciler struct {
 	// Namespace is the controller's own namespace, where credential Secrets are
 	// resolved. Defaults to DefaultControllerNamespace via controllerNamespace().
 	Namespace string
+	// SecretScope limits the password-Secret watch to the namespaces the
+	// controller may use Secrets in. Nil watches every namespace.
+	SecretScope *ctrlshared.SecretScope
 	// NewClient builds the Keycloak client from a resolved credential. Defaults to
 	// NewUserClient; tests override it with a fake factory.
 	NewClient UserClientFactory
@@ -1010,7 +1013,7 @@ func (r *UserReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// selector cannot cover two label keys. A data change still bumps the
 	// resourceVersion, so it reaches the map function; the reconcile then reads
 	// the Secret through APIReader.
-	secrets, err := ctrlshared.NewSecretMetadataCache(mgr, keycloakv1alpha1.UserPasswordSecretLabel)
+	secrets, err := ctrlshared.NewSecretMetadataCache(mgr, r.SecretScope, keycloakv1alpha1.UserPasswordSecretLabel)
 	if err != nil {
 		return err
 	}
