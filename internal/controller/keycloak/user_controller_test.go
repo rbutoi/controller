@@ -17,6 +17,7 @@ import (
 
 	keycloakv1alpha1 "go.holos.run/controller/api/keycloak/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"go.holos.run/controller/internal/keycloak"
 )
 
@@ -1898,5 +1899,82 @@ func TestUserNamesKeycloakErrorBacksOff(t *testing.T) {
 	}
 	if got.Status.LastMutatedTime == nil || got.Status.LastMutationReason != keycloakv1alpha1.MutationReasonSpecChange {
 		t.Errorf("mutation stamp = (%v, %q), want the earlier mutations stamped SpecChange", got.Status.LastMutatedTime, got.Status.LastMutationReason)
+	}
+}
+
+func TestUserPasswordSecretOutsideSecretNamespaces(t *testing.T) {
+	if shared == nil {
+		t.Skip("envtest not provisioned")
+	}
+	ctx := context.Background()
+	const userNS = "kc-user-pw-scope-claim"
+	const secretNS = "kc-user-pw-scope-secrets"
+	makeNamespace(t, ctx, userNS)
+	makeNamespace(t, ctx, secretNS)
+	createIgnoreExists(t, ctx, newCredentialSecret(userNS, keycloakv1alpha1.DefaultCredentialsSecretName))
+	readyInstance(t, ctx, userNS, "kc")
+	createIgnoreExists(t, ctx, newPasswordSecret(secretNS, "dave-password", "", placeholderPassword))
+	secretName := "dave-password"
+	createIgnoreExists(t, ctx, &securityv1alpha1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Namespace: secretNS, Name: "allow-dave-password"},
+		Spec: securityv1alpha1.ReferenceGrantSpec{
+			From: []securityv1alpha1.ReferenceGrantFrom{{Group: keycloakv1alpha1.GroupVersion.Group, Kind: "User", Namespace: userNS}},
+			To:   []securityv1alpha1.ReferenceGrantTo{{Group: "", Kind: "Secret", Name: &secretName}},
+		},
+	})
+
+	key := createPasswordUser(t, ctx, userNS, "dave", &keycloakv1alpha1.PasswordSecretReference{Name: secretName, Namespace: secretNS}, false)
+	fake := newFakeClient()
+	r, recorder := newUserReconciler(fake, userNS)
+
+	// The ReferenceGrant allows the read, but the controller may not use
+	// Secrets in secretNS.
+	scope, err := ctrlshared.ParseSecretNamespaces(userNS, userNS)
+	if err != nil {
+		t.Fatalf("parsing secret namespaces: %v", err)
+	}
+	r.Client = ctrlshared.NewSecretScopedClient(shared.k8sClient, scope)
+	r.APIReader = ctrlshared.NewSecretScopedReader(shared.k8sClient, scope)
+
+	_, _ = reconcileUser(ctx, r, key) // finalizer
+	result, err := reconcileUser(ctx, r, key)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.RequeueAfter != requeueDependency {
+		t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, requeueDependency)
+	}
+	got := getUser(t, ctx, key)
+	cond := meta.FindStatusCondition(got.Status.Conditions, ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPasswordSecretNotGranted {
+		t.Fatalf("Ready = %+v, want False/%s", cond, ReasonPasswordSecretNotGranted)
+	}
+	for _, want := range []string{"--secret-namespaces", `"` + secretNS + `"`, secretNS + "/dave-password"} {
+		if !strings.Contains(cond.Message, want) {
+			t.Errorf("message %q does not name %q", cond.Message, want)
+		}
+	}
+	if fake.createUserCount != 0 || fake.setPasswordCalls() != 0 {
+		t.Errorf("a Secret outside --secret-namespaces must not reach Keycloak; calls = %v", fake.calls)
+	}
+	assertEvent(t, recorder, ReasonPasswordSecretNotGranted)
+
+	// Listing the namespace turns the same User Ready.
+	scope, err = ctrlshared.ParseSecretNamespaces(userNS+","+secretNS, userNS)
+	if err != nil {
+		t.Fatalf("parsing secret namespaces: %v", err)
+	}
+	r.Client = ctrlshared.NewSecretScopedClient(shared.k8sClient, scope)
+	r.APIReader = ctrlshared.NewSecretScopedReader(shared.k8sClient, scope)
+	if _, err := reconcileUser(ctx, r, key); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got = getUser(t, ctx, key)
+	status, reason, _ := conditionStatus(got.Status.Conditions, ConditionReady)
+	if status != metav1.ConditionTrue || reason != ReasonCreated {
+		t.Fatalf("Ready = (%v, %v), want (True, %s)", status, reason, ReasonCreated)
+	}
+	if pw, ok := fake.password(got.Status.UserID); !ok || pw.value != placeholderPassword {
+		t.Errorf("password = (%+v, %v), want the Secret value", pw, ok)
 	}
 }

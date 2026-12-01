@@ -287,6 +287,9 @@ func (r *OrganizationReconciler) reconcileRobot(ctx context.Context, qc OrgClien
 	// Refuse a Secret this Organization did not write before making a
 	// credential it could not deliver.
 	existing, err := r.getRobotSecret(ctx, ref)
+	if ctrlshared.IsSecretNamespaceError(err) {
+		return mutation, secretNamespaceError(ref, err)
+	}
 	if err != nil {
 		return mutation, &robotError{err: err}
 	}
@@ -374,6 +377,18 @@ func markRobotUnknown(org *quayv1alpha1.Organization) bool {
 		"the robot was not checked because the organization did not reconcile", org.Generation)
 }
 
+// secretNamespaceError is the robotNotReady outcome of a Secret in a namespace
+// the controller is not allowed to use, because --secret-namespaces does not
+// list it. It reuses the not-granted reason: the Secret cannot be written until
+// access to its namespace is granted, here by the operator of the controller.
+func secretNamespaceError(ref quayv1alpha1.RobotSecretReference, err error) *robotNotReady {
+	return &robotNotReady{
+		reason:     quayv1alpha1.ReasonRobotSecretNotGranted,
+		dependency: true,
+		message:    fmt.Sprintf("writing robot Secret %s/%s is not allowed: %v", ref.Namespace, ref.Name, err),
+	}
+}
+
 // robotSecretGranted reports whether a ReferenceGrant in the Secret's
 // namespace lets this Organization write the Secret. The grant's to entry must
 // name the Secret: an entry without a name would authorize every Secret in the
@@ -423,6 +438,11 @@ func robotSecretOwned(secret *corev1.Secret, org *quayv1alpha1.Organization) boo
 // alone. It reports whether it deleted a Secret.
 func (r *OrganizationReconciler) deleteRobotSecret(ctx context.Context, org *quayv1alpha1.Organization, ref quayv1alpha1.RobotSecretReference) (bool, error) {
 	secret, err := r.getRobotSecret(ctx, ref)
+	if ctrlshared.IsSecretNamespaceError(err) {
+		// The controller may not use Secrets in this namespace, so it cannot
+		// delete one there.
+		return false, nil
+	}
 	if err != nil || secret == nil {
 		return false, err
 	}

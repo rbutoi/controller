@@ -100,6 +100,43 @@ make deploy IMG=ghcr.io/holos-run/holos-controller:vX.Y.Z@sha256:<digest>
 
 `make deploy-manifests IMG=...` prints what `make deploy` applies.
 
+### Limit Secret access to some namespaces
+
+By default the generated ClusterRole lets the controller read and write
+Secrets in every namespace. To limit that, start the manager with
+`--secret-namespaces=<namespace>,<namespace>`. The controller's own namespace is
+always included. The flag does three things:
+
+- The Secret informer lists and watches only those namespaces.
+- The controller refuses any other Secret operation before it calls the API
+  server. A resource that points at a Secret in another namespace reports
+  `Ready=False` (an `Organization` robot as `RobotReady=False`, a `User`
+  password as `Ready=False`) with a message that names the flag.
+- Nothing in the generated RBAC changes. You replace the cluster-wide Secret
+  rule with a Role and RoleBinding in each listed namespace.
+
+Remove the `secrets` rule from `holos-controller-manager-role`, for example with
+a kustomize patch, and bind a Role like this one in each listed namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: holos-controller-secrets
+  namespace: <namespace>
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, delete]
+```
+
+`list` and `watch` are needed in every listed namespace, because the Secret
+informer starts with the manager. `get` alone is enough in a namespace that
+holds only Secrets the controller reads, such as a `Repository` webhook URL.
+`create` is needed where a `Client` delivers its secret, and `update` and
+`delete` where an `Organization` robot is written. A `Secret` the controller
+wrote in a namespace that you later remove from the list stays there.
+
 ## Develop
 
 Go, docker with buildx, and make. `make help` lists the targets.

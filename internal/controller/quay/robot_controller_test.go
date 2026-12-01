@@ -18,6 +18,7 @@ import (
 
 	quayv1alpha1 "go.holos.run/controller/api/quay/v1alpha1"
 	securityv1alpha1 "go.holos.run/controller/api/security/v1alpha1"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	"go.holos.run/controller/internal/quay"
 )
 
@@ -851,4 +852,77 @@ func TestRobotReadyUnknownWhenOrganizationFails(t *testing.T) {
 	f.fake.getErr = nil
 	f.mustReconcile(ctx, t)
 	assertRobotCondition(t, getOrg(ctx, t, f.key), metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
+}
+
+// scopeSecrets limits the fixture's reconciler to Secrets in the given
+// namespaces, as --secret-namespaces does; the controller namespace is
+// always in the scope.
+func (f *robotFixture) scopeSecrets(t *testing.T, namespaces ...string) {
+	t.Helper()
+	scope, err := ctrlshared.ParseSecretNamespaces(strings.Join(namespaces, ","), f.r.Namespace)
+	if err != nil {
+		t.Fatalf("parsing secret namespaces: %v", err)
+	}
+	f.r.Client = ctrlshared.NewSecretScopedClient(f.r.Client, scope)
+	f.r.APIReader = ctrlshared.NewSecretScopedReader(f.r.APIReader, scope)
+}
+
+func TestRobotSecretOutsideSecretNamespaces(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "outofscope")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	other := makeNamespace(ctx, t)
+	f.scopeSecrets(t, other) // not the target namespace
+
+	res := f.mustReconcile(ctx, t)
+	if res.RequeueAfter != requeueDependency {
+		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, requeueDependency)
+	}
+	org := getOrg(ctx, t, f.key)
+	assertRobotCondition(t, org, metav1.ConditionFalse, quayv1alpha1.ReasonRobotSecretNotGranted)
+	if got := conditionStatus(org, quayv1alpha1.ConditionReady); got != metav1.ConditionFalse {
+		t.Errorf("Ready = %q, want False", got)
+	}
+	msg := conditionMessage(org, quayv1alpha1.ConditionRobotReady)
+	for _, want := range []string{"--secret-namespaces", `"` + f.targetNS + `"`, f.targetNS + "/" + testRobotSecret} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("condition message %q does not name %q", msg, want)
+		}
+	}
+	if f.secret(ctx, t) != nil {
+		t.Error("Secret written outside --secret-namespaces")
+	}
+	if _, ok := f.fake.robot("outofscope", testRobotName); ok {
+		t.Error("robot created although its credential cannot be delivered")
+	}
+}
+
+func TestRobotSecretInsideSecretNamespaces(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "inscope")
+	f.grant(ctx, t, k8sptr.To(testRobotSecret))
+	f.scopeSecrets(t, f.targetNS)
+
+	f.mustReconcile(ctx, t)
+	org := getOrg(ctx, t, f.key)
+	assertRobotCondition(t, org, metav1.ConditionTrue, quayv1alpha1.ReasonRobotReady)
+	if f.secret(ctx, t) == nil {
+		t.Error("Secret not delivered in a namespace listed in --secret-namespaces")
+	}
+}
+
+func TestRobotMissingGrantOutsideSecretNamespaces(t *testing.T) {
+	ctx := t.Context()
+	f := newRobotFixture(ctx, t, "nograntscope")
+	f.scopeSecrets(t, makeNamespace(ctx, t))
+
+	// With neither a grant nor access to the namespace, the Organization
+	// reports the missing grant. The refused Secret read is not a retried
+	// error.
+	res := f.mustReconcile(ctx, t)
+	if res.RequeueAfter != requeueDependency {
+		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, requeueDependency)
+	}
+	org := getOrg(ctx, t, f.key)
+	assertRobotCondition(t, org, metav1.ConditionFalse, quayv1alpha1.ReasonRobotSecretNotGranted)
 }

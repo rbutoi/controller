@@ -37,6 +37,7 @@ import (
 	substratev1alpha1 "go.holos.run/controller/api/substrate/v1alpha1"
 	keycloakcontroller "go.holos.run/controller/internal/controller/keycloak"
 	quaycontroller "go.holos.run/controller/internal/controller/quay"
+	ctrlshared "go.holos.run/controller/internal/controller/shared"
 	substratecontroller "go.holos.run/controller/internal/controller/substrate"
 	"go.holos.run/controller/internal/substrate"
 )
@@ -84,6 +85,10 @@ import (
 // quay.holos.run/robot-owner annotation to name the Organization by
 // namespace, name and UID. The controller already held cluster-wide get on
 // Secrets, so list adds enumeration, not access to data it could not read.
+//
+// By default these Secret verbs are cluster-wide. --secret-namespaces limits the
+// controller to Secrets in the namespaces it names, and an operator then
+// replaces the generated cluster-wide Secret rule with a Role in each of them.
 //
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations;repositories,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=quay.holos.run,resources=organizations/status;repositories/status,verbs=get;update;patch
@@ -160,6 +165,14 @@ func main() {
 	flag.StringVar(&substrateServiceAccount, "substrate-service-account", "ate-client",
 		"The ServiceAccount in --atespace-namespace whose tokens, by TokenRequest, the controller calls Substrate's API with.")
 
+	// --secret-namespaces limits the namespaces in which the controller reads
+	// and writes Secrets. Unset, it uses Secrets in every namespace.
+	var secretNamespaces string
+	flag.StringVar(&secretNamespaces, "secret-namespaces", "",
+		"A comma-separated list of the namespaces in which the controller reads and writes Secrets, "+
+			"and in which its Secret watch runs. The controller's own namespace is always included. "+
+			"Empty uses Secrets in every namespace. Grant the Secret access with a Role in each namespace.")
+
 	// zap.Options{Development: false} selects the production encoder, which is
 	// JSON. Binding the options to the flag set makes JSON the default
 	// encoding while still allowing operators to override via --zap-* flags;
@@ -171,6 +184,12 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	secretScope, err := ctrlshared.ParseSecretNamespaces(secretNamespaces, ctrlshared.ControllerNamespace())
+	if err != nil {
+		setupLog.Error(err, "invalid --secret-namespaces")
+		os.Exit(1)
+	}
 
 	metricsOptions := metricsserver.Options{
 		BindAddress: metricsAddr,
@@ -190,8 +209,12 @@ func main() {
 	// controller's robot-Secret watch, restricted and stripped here. The
 	// Atespace informer, when the reconciler is on, holds the served
 	// namespace's alone, so an Atespace anywhere else is never reconciled.
+	// With --secret-namespaces the Secret informer lists and watches only those
+	// namespaces, so namespaced Roles are enough RBAC for it.
+	secretCache := quaycontroller.RobotSecretCacheByObject()
+	secretCache.Namespaces = secretScope.CacheNamespaces()
 	byObject := map[client.Object]cache.ByObject{
-		&corev1.Secret{}: quaycontroller.RobotSecretCacheByObject(),
+		&corev1.Secret{}: secretCache,
 	}
 	if atespaceNamespace != "" {
 		byObject[&substratev1alpha1.Atespace{}] = substratecontroller.CacheByObject(atespaceNamespace)
@@ -210,6 +233,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	// With --secret-namespaces, the reconcilers get a client and reader that
+	// refuse Secret operations outside those namespaces before any API call,
+	// so a reference to another namespace reports an error that names the flag
+	// rather than an RBAC denial. Unset, they are the manager's own.
+	k8sClient := ctrlshared.NewSecretScopedClient(mgr.GetClient(), secretScope)
+	apiReader := ctrlshared.NewSecretScopedReader(mgr.GetAPIReader(), secretScope)
+	if secretScope != nil {
+		setupLog.Info("limiting Secret access to namespaces", "namespaces", secretScope.Namespaces())
+	}
+
 	// Register the Organization reconciler. It resolves the Quay
 	// superuser credential from the controller's own namespace — read from
 	// POD_NAMESPACE (the downward API, set by the deployment) and
@@ -217,7 +250,8 @@ func main() {
 	// SetupWithManager pick the env up. The Repository reconciler is wired
 	// below.
 	if err := (&quaycontroller.OrganizationReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Organization")
 		os.Exit(1)
@@ -229,7 +263,8 @@ func main() {
 	// empty lets SetupWithManager pick the env up. It additionally resolves the
 	// repo_push webhook URL from a Secret in each Repository's own namespace.
 	if err := (&quaycontroller.RepositoryReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Repository")
 		os.Exit(1)
@@ -242,21 +277,24 @@ func main() {
 	// pick the env up. The User and Client reconcilers are wired
 	// below.
 	if err := (&keycloakcontroller.InstanceReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Instance")
 		os.Exit(1)
 	}
 
 	if err := (&keycloakcontroller.GroupReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Group")
 		os.Exit(1)
 	}
 
 	if err := (&keycloakcontroller.MembershipReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "GroupMembership")
 		os.Exit(1)
@@ -267,7 +305,8 @@ func main() {
 	// auto-link, resolving the Keycloak admin credential from the controller's own
 	// namespace like the reconcilers above.
 	if err := (&keycloakcontroller.UserReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "User")
 		os.Exit(1)
@@ -279,7 +318,8 @@ func main() {
 	// Secret in the resource's namespace — the controller's first Secret-creating
 	// reconciler, hence the additional secrets create RBAC verb above.
 	if err := (&keycloakcontroller.ClientReconciler{
-		Client: mgr.GetClient(),
+		Client:    k8sClient,
+		APIReader: apiReader,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Client")
 		os.Exit(1)
