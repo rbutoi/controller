@@ -617,6 +617,16 @@ func (f *fakeClient) seedClient(clientID, uuid string) {
 	f.clientObjects[clientID] = keycloak.OIDCClient{ID: uuid, ClientID: clientID}
 }
 
+// seedClientObject registers a client with every field of c, modeling one
+// made by hand before a resource adopts it.
+func (f *fakeClient) seedClientObject(c keycloak.OIDCClient) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clients[c.ClientID] = c.ID
+	f.clientObjects[c.ClientID] = c
+	f.clientDescriptions[c.ID] = c.Description
+}
+
 // setClientAttributeDirect sets or, with an empty value, removes one attribute
 // of the client, modeling an out-of-band change, a client created before the
 // owner marker existed, or one another resource created.
@@ -1133,7 +1143,7 @@ func (f *fakeClient) EnsureProtocolMapper(ctx context.Context, clientUUID string
 	f.record("EnsureProtocolMapper:" + clientUUID + "/" + desired.Name)
 	key := clientUUID + "/" + desired.Name
 	if desired.Protocol == "" {
-		desired.Protocol = "openid-connect"
+		desired.Protocol = keycloak.ProtocolOpenIDConnect
 	}
 	// Model Keycloak: an empty config value is not stored, so the desired
 	// config compares, and is stored, without its empty values, and any other

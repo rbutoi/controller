@@ -61,6 +61,14 @@ const (
 	ownedClaimMapperPrefix    = "holos:claim:"
 )
 
+// Name prefixes of the protocol mappers the reconciler owns for a saml
+// client's spec.saml.attributes and spec.saml.groupsAttribute, under the same
+// rule as the prefixes above.
+const (
+	ownedSAMLAttributeMapperPrefix = "holos:attribute:"
+	ownedSAMLGroupsMapperPrefix    = "holos:groups:"
+)
+
 // ClientClient is the seam the Client reconciler drives Keycloak through.
 // It is the subset of internal/keycloak.Client's client, client-role,
 // protocol-mapper, and client-secret operations the reconciler needs, named as an
@@ -248,6 +256,12 @@ func (r *ClientReconciler) reconcileCreate(ctx context.Context, logger logr.Logg
 // seizure. Otherwise it adopts (spec.adopt) and converges, or records a terminal
 // Conflict without touching the foreign client.
 func (r *ClientReconciler) reconcileExisting(ctx context.Context, logger logr.Logger, kc ClientClient, kclient *keycloakv1alpha1.Client, existing *keycloak.OIDCClient) (ctrl.Result, error) {
+	if got, want := keycloak.ClientProtocol(existing), clientProtocol(kclient); got != want {
+		// Keycloak does not change a client's protocol, so converging it would
+		// program the wrong settings and mappers onto the client.
+		message := fmt.Sprintf("Keycloak client %q has protocol %s, but spec.type %s needs protocol %s; the client is not reconciled", kclient.Spec.ClientID, got, kclient.Spec.Type, want)
+		return r.recordConflict(ctx, logger, kclient, message)
+	}
 	if !kclient.Status.Created && !kclient.Status.Adopted && existing.Attributes[keycloak.OwnerUIDAttr] == string(kclient.UID) {
 		// The client carries this resource's UID: this resource created it, and
 		// the status write that recorded the create was lost. Claim it as created.
@@ -348,33 +362,37 @@ func (r *ClientReconciler) recordConflict(ctx context.Context, logger logr.Logge
 	return ctrl.Result{}, nil
 }
 
-// desiredClient builds the OIDC client representation to create from the spec. A
+// desiredClient builds the client representation to create from the spec. A
 // public client is created with the PKCE S256 attribute so its authorization-code
 // flow requires PKCE by default (the platform public-client guardrail,
-// keycloak-clients.md); a confidential client carries no PKCE attribute.
+// keycloak-clients.md); a confidential client carries no PKCE attribute. A saml
+// client is created with protocol saml and its SAML settings, and none of the
+// OIDC fields.
 func (r *ClientReconciler) desiredClient(kclient *keycloakv1alpha1.Client) keycloak.OIDCClient {
-	public := kclient.Spec.Type == keycloakv1alpha1.ClientTypePublic
+	f := clientFields(kclient)
 	c := keycloak.OIDCClient{
-		ClientID:     kclient.Spec.ClientID,
-		Name:         kclient.Name,
-		Enabled:      true,
-		PublicClient: public,
-		RedirectURIs: kclient.Spec.RedirectURIs,
-		WebOrigins:   kclient.Spec.WebOrigins,
-		Description:  kclient.Spec.Description,
+		ClientID:               kclient.Spec.ClientID,
+		Name:                   kclient.Name,
+		Enabled:                *f.Enabled,
+		RedirectURIs:           *f.RedirectURIs,
+		Description:            *f.Description,
+		StandardFlowEnabled:    f.StandardFlowEnabled,
+		FullScopeAllowed:       f.FullScopeAllowed,
+		ServiceAccountsEnabled: f.ServiceAccountsEnabled,
+		Attributes:             f.Attributes,
 	}
-	standard, fullScope := standardFlow(kclient), fullScopeAllowed(kclient)
-	c.StandardFlowEnabled = &standard
-	c.FullScopeAllowed = &fullScope
-	if sa := kclient.Spec.ServiceAccounts; sa != nil {
-		v := *sa
-		c.ServiceAccountsEnabled = &v
+	if isSAML(kclient) {
+		c.Protocol = keycloak.ProtocolSAML
 	}
-	set, _ := tokenAttributes(kclient)
+	if f.PublicClient != nil {
+		c.PublicClient = *f.PublicClient
+	}
+	if f.WebOrigins != nil {
+		c.WebOrigins = *f.WebOrigins
+	}
 	// The owner marker goes in the create itself, so the client never exists
 	// without the record that this resource created it.
-	set[keycloak.OwnerUIDAttr] = string(kclient.UID)
-	c.Attributes = set
+	c.Attributes[keycloak.OwnerUIDAttr] = string(kclient.UID)
 	return c
 }
 
@@ -410,6 +428,49 @@ func fullScopeAllowed(kclient *keycloakv1alpha1.Client) bool {
 	return kclient.Spec.FullScopeAllowed == nil || *kclient.Spec.FullScopeAllowed
 }
 
+// isSAML reports whether the client is of type saml.
+func isSAML(kclient *keycloakv1alpha1.Client) bool {
+	return kclient.Spec.Type == keycloakv1alpha1.ClientTypeSAML
+}
+
+// clientProtocol is the Keycloak protocol spec.type needs.
+func clientProtocol(kclient *keycloakv1alpha1.Client) string {
+	if isSAML(kclient) {
+		return keycloak.ProtocolSAML
+	}
+	return keycloak.ProtocolOpenIDConnect
+}
+
+// clientAttributes returns the managed client attributes to set and to
+// remove: a saml client's SAML settings, or an OIDC client's token attributes.
+func clientAttributes(kclient *keycloakv1alpha1.Client) (set map[string]string, remove []string) {
+	if isSAML(kclient) {
+		return samlAttributes(kclient), nil
+	}
+	return tokenAttributes(kclient)
+}
+
+// samlAttributes returns the client attributes of a saml client's
+// spec.saml, each setting at its documented default when omitted.
+func samlAttributes(kclient *keycloakv1alpha1.Client) map[string]string {
+	s := kclient.Spec.SAML
+	if s == nil {
+		s = &keycloakv1alpha1.SAMLSettings{}
+	}
+	on := func(b *bool) bool { return b == nil || *b }
+	nameID := string(s.NameIDFormat)
+	if nameID == "" {
+		nameID = "username"
+	}
+	return map[string]string{
+		keycloak.SAMLClientSignatureAttr:    strconv.FormatBool(on(s.ClientSignatureRequired)),
+		keycloak.SAMLServerSignatureAttr:    strconv.FormatBool(on(s.SignDocuments)),
+		keycloak.SAMLAssertionSignatureAttr: strconv.FormatBool(s.SignAssertions),
+		keycloak.SAMLForcePostBindingAttr:   strconv.FormatBool(on(s.ForcePostBinding)),
+		keycloak.SAMLNameIDFormatAttr:       nameID,
+	}
+}
+
 // tokenAttributes returns the managed client attributes to set and to remove:
 // the PKCE code-challenge method, S256 on a public client and removed from a
 // confidential one; the device grant, "true" when spec.deviceAuthorizationGrant
@@ -443,37 +504,15 @@ func tokenAttributes(kclient *keycloakv1alpha1.Client) (set map[string]string, r
 // gets that attribute actively REMOVED so an adopted/pre-existing confidential
 // client carrying a stale S256 converges to no-PKCE (rather than keeping a stale
 // PKCE requirement the merge-only path would never clear).
+//
+// A saml client converges enabled, redirect URIs, description, full scope and
+// its SAML settings. The OIDC fields, publicClient and webOrigins among them,
+// are left as they are: Keycloak does not use them for a SAML client.
 func (r *ClientReconciler) updateClient(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string, existing *keycloak.OIDCClient) (bool, error) {
-	enabled := true
-	public := kclient.Spec.Type == keycloakv1alpha1.ClientTypePublic
-	redirects := append([]string(nil), kclient.Spec.RedirectURIs...)
-	origins := append([]string(nil), kclient.Spec.WebOrigins...)
-	desc := kclient.Spec.Description
-	standard, fullScope := standardFlow(kclient), fullScopeAllowed(kclient)
-	fields := keycloak.ClientFields{
-		Enabled:             &enabled,
-		PublicClient:        &public,
-		RedirectURIs:        &redirects,
-		WebOrigins:          &origins,
-		Description:         &desc, // always send: corrects drift, clears when empty
-		StandardFlowEnabled: &standard,
-		FullScopeAllowed:    &fullScope,
-	}
-	// An omitted serviceAccounts leaves Keycloak's flag alone: turning it off
-	// deletes the service account user and its grants.
-	if sa := kclient.Spec.ServiceAccounts; sa != nil {
-		v := *sa
-		fields.ServiceAccountsEnabled = &v
-	}
-	// A confidential client gets any stale PKCE code-challenge attribute
-	// actively cleared, so an adopted client that previously required PKCE
-	// converges to no-PKCE; the device grant and the token lifespan are cleared
-	// the same way when the spec leaves them out.
-	fields.Attributes, fields.RemoveAttributes = tokenAttributes(kclient)
 	if existing != nil && clientMatchesDesired(existing, kclient) {
 		return false, nil
 	}
-	err := kc.UpdateClientFields(ctx, clientUUID, fields)
+	err := kc.UpdateClientFields(ctx, clientUUID, clientFields(kclient))
 	recordKeycloakAPI(opUpdateClient, err)
 	if err != nil {
 		return false, fmt.Errorf("updating Keycloak client %q: %w", kclient.Spec.ClientID, err)
@@ -481,36 +520,72 @@ func (r *ClientReconciler) updateClient(ctx context.Context, kc ClientClient, kc
 	return true, nil
 }
 
-func clientMatchesDesired(existing *keycloak.OIDCClient, kclient *keycloakv1alpha1.Client) bool {
+// clientFields returns the managed fields of the client: the fields
+// desiredClient creates it with and updateClient converges. A field left nil
+// is not managed for this client.
+func clientFields(kclient *keycloakv1alpha1.Client) keycloak.ClientFields {
+	enabled := true
+	redirects := append([]string(nil), kclient.Spec.RedirectURIs...)
+	desc := kclient.Spec.Description
+	fullScope := fullScopeAllowed(kclient)
+	fields := keycloak.ClientFields{
+		Enabled:          &enabled,
+		RedirectURIs:     &redirects,
+		Description:      &desc, // always send: corrects drift, clears when empty
+		FullScopeAllowed: &fullScope,
+	}
+	// A confidential client gets any stale PKCE code-challenge attribute
+	// actively cleared, so an adopted client that previously required PKCE
+	// converges to no-PKCE; the device grant and the token lifespan are cleared
+	// the same way when the spec leaves them out.
+	fields.Attributes, fields.RemoveAttributes = clientAttributes(kclient)
+	if isSAML(kclient) {
+		return fields
+	}
 	public := kclient.Spec.Type == keycloakv1alpha1.ClientTypePublic
-	if !existing.Enabled || existing.PublicClient != public {
+	origins := append([]string(nil), kclient.Spec.WebOrigins...)
+	standard := standardFlow(kclient)
+	fields.PublicClient = &public
+	fields.WebOrigins = &origins
+	fields.StandardFlowEnabled = &standard
+	// An omitted serviceAccounts leaves Keycloak's flag alone: turning it off
+	// deletes the service account user and its grants.
+	if sa := kclient.Spec.ServiceAccounts; sa != nil {
+		v := *sa
+		fields.ServiceAccountsEnabled = &v
+	}
+	return fields
+}
+
+// clientMatchesDesired reports whether existing already has every managed
+// field of clientFields. A flag Keycloak did not report is read as its
+// default: on for full scope and the standard flow, off for service accounts.
+func clientMatchesDesired(existing *keycloak.OIDCClient, kclient *keycloakv1alpha1.Client) bool {
+	f := clientFields(kclient)
+	if existing.Enabled != *f.Enabled || existing.Description != *f.Description || !sameStringSet(existing.RedirectURIs, *f.RedirectURIs) {
 		return false
 	}
-	if existing.Description != kclient.Spec.Description {
+	if (existing.FullScopeAllowed == nil || *existing.FullScopeAllowed) != *f.FullScopeAllowed {
 		return false
 	}
-	if !sameStringSet(existing.RedirectURIs, kclient.Spec.RedirectURIs) || !sameStringSet(existing.WebOrigins, kclient.Spec.WebOrigins) {
+	if f.StandardFlowEnabled != nil && (existing.StandardFlowEnabled == nil || *existing.StandardFlowEnabled) != *f.StandardFlowEnabled {
 		return false
 	}
-	// A flag Keycloak did not report is read as its default, on.
-	if (existing.StandardFlowEnabled == nil || *existing.StandardFlowEnabled) != standardFlow(kclient) {
+	if f.ServiceAccountsEnabled != nil && (existing.ServiceAccountsEnabled != nil && *existing.ServiceAccountsEnabled) != *f.ServiceAccountsEnabled {
 		return false
 	}
-	if (existing.FullScopeAllowed == nil || *existing.FullScopeAllowed) != fullScopeAllowed(kclient) {
+	if f.PublicClient != nil && existing.PublicClient != *f.PublicClient {
 		return false
 	}
-	// A flag Keycloak did not report is read as its default, off. An omitted
-	// serviceAccounts is not compared.
-	if sa := kclient.Spec.ServiceAccounts; sa != nil && (existing.ServiceAccountsEnabled != nil && *existing.ServiceAccountsEnabled) != *sa {
+	if f.WebOrigins != nil && !sameStringSet(existing.WebOrigins, *f.WebOrigins) {
 		return false
 	}
-	set, remove := tokenAttributes(kclient)
-	for k, v := range set {
+	for k, v := range f.Attributes {
 		if existing.Attributes[k] != v {
 			return false
 		}
 	}
-	for _, k := range remove {
+	for _, k := range f.RemoveAttributes {
 		if existing.Attributes[k] != "" {
 			return false
 		}
@@ -554,8 +629,12 @@ func (r *ClientReconciler) ensureClientRoles(ctx context.Context, kc ClientClien
 // client, configured to emit this client's own client-role names into the shared
 // groups claim — the mechanism that surfaces a role group's conferred client role
 // (the my-project-{owner,editor,viewer} claim value) on login. It is the
-// per-client analog of the platform's quay-client-roles mapper.
+// per-client analog of the platform's quay-client-roles mapper. A saml client
+// has no token claims, so it is skipped.
 func (r *ClientReconciler) ensureRoleMapper(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) error {
+	if isSAML(kclient) {
+		return nil
+	}
 	err := kc.EnsureClientRoleMapper(ctx, clientUUID, clientRoleMapperName, kclient.Spec.ClientID, groupsClaimName)
 	recordKeycloakAPI(opEnsureClientRoleMapper, err)
 	if err != nil {
@@ -567,8 +646,11 @@ func (r *ClientReconciler) ensureRoleMapper(ctx context.Context, kc ClientClient
 // ensureAudienceMapper ensures the own-audience oidc-audience-mapper, which
 // puts this client's clientId in the access token's aud, when spec.ownAudience
 // is set, and deletes a mapper of that name when it is not. It reports whether
-// it changed Keycloak.
+// it changed Keycloak. A saml client has no access token, so it is skipped.
 func (r *ClientReconciler) ensureAudienceMapper(ctx context.Context, kc ClientClient, kclient *keycloakv1alpha1.Client, clientUUID string) (bool, error) {
+	if isSAML(kclient) {
+		return false, nil
+	}
 	if !kclient.Spec.OwnAudience {
 		deleted, err := kc.DeleteProtocolMapperByName(ctx, clientUUID, audienceMapperName)
 		recordKeycloakAPI(opDeleteAudienceMapper, err)
@@ -579,7 +661,7 @@ func (r *ClientReconciler) ensureAudienceMapper(ctx context.Context, kc ClientCl
 	}
 	changed, err := kc.EnsureProtocolMapper(ctx, clientUUID, keycloak.ProtocolMapper{
 		Name:           audienceMapperName,
-		Protocol:       "openid-connect",
+		Protocol:       keycloak.ProtocolOpenIDConnect,
 		ProtocolMapper: keycloak.ProtocolMapperAudience,
 		Config:         keycloak.AudienceMapperConfig(kclient.Spec.ClientID),
 	})
@@ -590,15 +672,15 @@ func (r *ClientReconciler) ensureAudienceMapper(ctx context.Context, kc ClientCl
 	return changed, nil
 }
 
-// desiredOwnedMappers returns the protocol mappers spec.audiences and
-// spec.userAttributeClaims ask for, keyed by name.
+// desiredOwnedMappers returns the protocol mappers spec.audiences,
+// spec.userAttributeClaims and spec.saml ask for, keyed by name.
 func desiredOwnedMappers(kclient *keycloakv1alpha1.Client) map[string]keycloak.ProtocolMapper {
 	desired := map[string]keycloak.ProtocolMapper{}
 	for _, aud := range kclient.Spec.Audiences {
 		name := ownedAudienceMapperPrefix + aud
 		desired[name] = keycloak.ProtocolMapper{
 			Name:           name,
-			Protocol:       "openid-connect",
+			Protocol:       keycloak.ProtocolOpenIDConnect,
 			ProtocolMapper: keycloak.ProtocolMapperAudience,
 			Config:         keycloak.CustomAudienceMapperConfig(aud),
 		}
@@ -607,22 +689,51 @@ func desiredOwnedMappers(kclient *keycloakv1alpha1.Client) map[string]keycloak.P
 		name := ownedClaimMapperPrefix + c.Claim
 		desired[name] = keycloak.ProtocolMapper{
 			Name:           name,
-			Protocol:       "openid-connect",
+			Protocol:       keycloak.ProtocolOpenIDConnect,
 			ProtocolMapper: keycloak.ProtocolMapperUserAttribute,
 			Config:         keycloak.UserAttributeMapperConfig(c.Attribute, c.Claim, c.Aggregate, c.Multivalued),
+		}
+	}
+	if s := kclient.Spec.SAML; s != nil {
+		for _, a := range s.Attributes {
+			name := ownedSAMLAttributeMapperPrefix + a.AttributeName
+			format := string(a.NameFormat)
+			if format == "" {
+				format = keycloak.SAMLNameFormatBasic
+			}
+			desired[name] = keycloak.ProtocolMapper{
+				Name:           name,
+				Protocol:       keycloak.ProtocolSAML,
+				ProtocolMapper: keycloak.ProtocolMapperSAMLUserProperty,
+				Config:         keycloak.SAMLUserPropertyMapperConfig(a.UserProperty, a.AttributeName, a.FriendlyName, format),
+			}
+		}
+		if g := s.GroupsAttribute; g != "" {
+			name := ownedSAMLGroupsMapperPrefix + g
+			desired[name] = keycloak.ProtocolMapper{
+				Name:           name,
+				Protocol:       keycloak.ProtocolSAML,
+				ProtocolMapper: keycloak.ProtocolMapperSAMLGroupMembership,
+				Config:         keycloak.SAMLGroupMembershipMapperConfig(g),
+			}
 		}
 	}
 	return desired
 }
 
 // ownedMapperName reports whether a protocol mapper of this name is one the
-// reconciler owns for spec.audiences or spec.userAttributeClaims.
+// reconciler owns for spec.audiences, spec.userAttributeClaims or spec.saml.
 func ownedMapperName(name string) bool {
-	return strings.HasPrefix(name, ownedAudienceMapperPrefix) || strings.HasPrefix(name, ownedClaimMapperPrefix)
+	for _, prefix := range []string{ownedAudienceMapperPrefix, ownedClaimMapperPrefix, ownedSAMLAttributeMapperPrefix, ownedSAMLGroupsMapperPrefix} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // ensureOwnedMappers converges the protocol mappers the reconciler owns for
-// spec.audiences and spec.userAttributeClaims: it creates a missing one,
+// spec.audiences, spec.userAttributeClaims and spec.saml: it creates a missing one,
 // corrects a drifted one, and deletes an owned one the spec no longer lists.
 // A mapper whose name lacks an owned prefix is never touched. It reports
 // whether it changed Keycloak.

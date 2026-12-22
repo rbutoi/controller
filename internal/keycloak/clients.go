@@ -118,8 +118,8 @@ func (f ClientFields) Apply(raw RawClient) {
 const ProtocolMapperClientRole = "oidc-usermodel-client-role-mapper"
 
 // OIDCClient is the subset of a Keycloak client representation the reconcilers
-// read back and create. It is the Keycloak OIDC client, distinct from this
-// package's own *Client (the API client).
+// read back and create. It is a Keycloak OIDC or SAML client, distinct from
+// this package's own *Client (the API client).
 type OIDCClient struct {
 	// ID is the client's UUID (read-only; assigned by Keycloak on create). It is
 	// the {clientUUID} path segment of every per-client admin endpoint, distinct
@@ -130,6 +130,10 @@ type OIDCClient struct {
 	ClientID string `json:"clientId,omitempty"`
 	// Name is the client's display name.
 	Name string `json:"name,omitempty"`
+	// Protocol is the client's protocol, ProtocolOpenIDConnect or ProtocolSAML.
+	// omitempty so a create that leaves it unset gets Keycloak's default,
+	// openid-connect.
+	Protocol string `json:"protocol,omitempty"`
 	// Description is the client's free-text description. omitempty so an unset
 	// description is not sent on create (Keycloak then defaults it to empty,
 	// the backward-compatible behavior). Distinct from ClientRole.Description.
@@ -162,6 +166,42 @@ type OIDCClient struct {
 	// omitempty so an unset map is not sent.
 	Attributes map[string]string `json:"attributes,omitempty"`
 }
+
+// Keycloak client and protocol-mapper protocols.
+const (
+	ProtocolOpenIDConnect = "openid-connect"
+	ProtocolSAML          = "saml"
+)
+
+// ClientProtocol is the protocol of c, which Keycloak reports as
+// openid-connect when the representation leaves it out.
+func ClientProtocol(c *OIDCClient) string {
+	if c.Protocol == "" {
+		return ProtocolOpenIDConnect
+	}
+	return c.Protocol
+}
+
+// Keycloak client-attribute keys of a SAML client's settings, each "true" or
+// "false" except SAMLNameIDFormatAttr.
+const (
+	// SAMLClientSignatureAttr is whether the service provider must sign its
+	// requests.
+	SAMLClientSignatureAttr = "saml.client.signature"
+	// SAMLServerSignatureAttr is whether Keycloak signs the SAML response.
+	SAMLServerSignatureAttr = "saml.server.signature"
+	// SAMLAssertionSignatureAttr is whether Keycloak signs the assertion.
+	SAMLAssertionSignatureAttr = "saml.assertion.signature"
+	// SAMLForcePostBindingAttr is whether Keycloak always answers with the
+	// HTTP-POST binding.
+	SAMLForcePostBindingAttr = "saml.force.post.binding"
+	// SAMLNameIDFormatAttr is the format of the subject's NameID, such as
+	// username.
+	SAMLNameIDFormatAttr = "saml_name_id_format"
+)
+
+// SAMLNameFormatBasic is the Basic NameFormat of a SAML assertion attribute.
+const SAMLNameFormatBasic = "Basic"
 
 // PKCECodeChallengeMethodAttr is the Keycloak client-attribute key holding the
 // PKCE code-challenge method (e.g. "S256"). The Client reconciler sets it
@@ -384,7 +424,7 @@ var keycloakDefaultMapperConfig = map[string]string{
 // Keycloak default in keycloakDefaultMapperConfig.
 func mapperMatchesDesired(existing ProtocolMapper, desiredProtocol, desiredType string, desiredConfig map[string]string) bool {
 	if desiredProtocol == "" {
-		desiredProtocol = "openid-connect"
+		desiredProtocol = ProtocolOpenIDConnect
 	}
 	if existing.ProtocolMapper != desiredType || existing.Protocol != desiredProtocol {
 		return false
@@ -432,13 +472,13 @@ func (c *Client) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, c
 		}
 		// A same-named mapper exists: leave it alone only when it already matches
 		// the desired type and config; otherwise PUT the corrected definition.
-		if mapperMatchesDesired(m, "openid-connect", ProtocolMapperClientRole, desiredConfig) {
+		if mapperMatchesDesired(m, ProtocolOpenIDConnect, ProtocolMapperClientRole, desiredConfig) {
 			return nil
 		}
 		corrected := ProtocolMapper{
 			ID:             m.ID,
 			Name:           name,
-			Protocol:       "openid-connect",
+			Protocol:       ProtocolOpenIDConnect,
 			ProtocolMapper: ProtocolMapperClientRole,
 			Config:         desiredConfig,
 		}
@@ -447,7 +487,7 @@ func (c *Client) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, c
 
 	mapper := ProtocolMapper{
 		Name:           name,
-		Protocol:       "openid-connect",
+		Protocol:       ProtocolOpenIDConnect,
 		ProtocolMapper: ProtocolMapperClientRole,
 		Config:         desiredConfig,
 	}
@@ -464,13 +504,13 @@ func (c *Client) EnsureClientRoleMapper(ctx context.Context, clientUUID, name, c
 		if m.Name != name {
 			continue
 		}
-		if mapperMatchesDesired(m, "openid-connect", ProtocolMapperClientRole, desiredConfig) {
+		if mapperMatchesDesired(m, ProtocolOpenIDConnect, ProtocolMapperClientRole, desiredConfig) {
 			return nil
 		}
 		corrected := ProtocolMapper{
 			ID:             m.ID,
 			Name:           name,
-			Protocol:       "openid-connect",
+			Protocol:       ProtocolOpenIDConnect,
 			ProtocolMapper: ProtocolMapperClientRole,
 			Config:         desiredConfig,
 		}
@@ -621,6 +661,41 @@ func UserAttributeMapperConfig(attribute, claim string, aggregate, multivalued b
 	}
 }
 
+// ProtocolMapperSAMLUserProperty is the Keycloak protocol-mapper type that
+// writes a property of the user into an attribute of a SAML assertion.
+const ProtocolMapperSAMLUserProperty = "saml-user-property-mapper"
+
+// ProtocolMapperSAMLGroupMembership is the Keycloak protocol-mapper type that
+// lists the user's groups in an attribute of a SAML assertion.
+const ProtocolMapperSAMLGroupMembership = "saml-group-membership-mapper"
+
+// SAMLUserPropertyMapperConfig builds the desired saml-user-property-mapper
+// config: the user property into the named assertion attribute. An empty
+// friendlyName is given as "", so a friendly name added by hand is a drift,
+// corrected back to none.
+func SAMLUserPropertyMapperConfig(property, attributeName, friendlyName, nameFormat string) map[string]string {
+	return map[string]string{
+		"user.attribute":       property,
+		"attribute.name":       attributeName,
+		"friendly.name":        friendlyName,
+		"attribute.nameformat": nameFormat,
+	}
+}
+
+// SAMLGroupMembershipMapperConfig builds the desired
+// saml-group-membership-mapper config: one attribute, NameFormat Basic, with a
+// value for each of the user's groups, named by the group's name and not its
+// full path.
+func SAMLGroupMembershipMapperConfig(attributeName string) map[string]string {
+	return map[string]string{
+		"attribute.name":       attributeName,
+		"attribute.nameformat": SAMLNameFormatBasic,
+		"friendly.name":        "",
+		"full.path":            "false",
+		"single":               "true",
+	}
+}
+
 // DeleteProtocolMapper deletes the client's protocol mapper by its ID via
 // DELETE /admin/realms/{realm}/clients/{clientUUID}/protocol-mappers/models/{id}.
 // A mapper already gone is not an error.
@@ -677,7 +752,7 @@ func AudienceMapperConfig(clientID string) map[string]string {
 // re-reading and converging. It reports whether it changed Keycloak.
 func (c *Client) EnsureProtocolMapper(ctx context.Context, clientUUID string, desired ProtocolMapper) (bool, error) {
 	if desired.Protocol == "" {
-		desired.Protocol = "openid-connect"
+		desired.Protocol = ProtocolOpenIDConnect
 	}
 	converge := func(mappers []ProtocolMapper) (found, changed bool, err error) {
 		for _, m := range mappers {
