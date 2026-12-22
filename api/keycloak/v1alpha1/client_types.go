@@ -4,12 +4,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// ClientType is the OIDC client type: a public client (SPA/CLI, no
-// secret, PKCE) or a confidential client (authenticated by a delivered secret).
-// It mirrors the public (argocd/kargo) vs confidential (quay) distinction in
-// the platform realm (keycloak-clients.md).
+// ClientType is the client type: a public OIDC client (SPA/CLI, no
+// secret, PKCE), a confidential OIDC client (authenticated by a delivered
+// secret), or a SAML client. It mirrors the public (argocd/kargo) vs
+// confidential (quay) distinction in the platform realm (keycloak-clients.md).
 //
-// +kubebuilder:validation:Enum=public;confidential
+// +kubebuilder:validation:Enum=public;confidential;saml
 type ClientType string
 
 const (
@@ -18,7 +18,117 @@ const (
 	// ClientTypeConfidential is a confidential OIDC client authenticated
 	// by a delivered client secret.
 	ClientTypeConfidential ClientType = "confidential"
+	// ClientTypeSAML is a SAML 2.0 client, Keycloak protocol saml.
+	ClientTypeSAML ClientType = "saml"
 )
+
+// SAMLNameIDFormat is the format of the NameID in the subject of a SAML
+// assertion, the Keycloak client attribute saml_name_id_format.
+//
+// +kubebuilder:validation:Enum=username;email;transient;persistent
+type SAMLNameIDFormat string
+
+// SAMLAttributeNameFormat is the NameFormat of an attribute in a SAML
+// assertion.
+//
+// +kubebuilder:validation:Enum=Basic;URI Reference;Unspecified
+type SAMLAttributeNameFormat string
+
+// SAMLAttribute writes one property of the user into an attribute of the SAML
+// assertion through a saml-user-property-mapper.
+type SAMLAttribute struct {
+	// AttributeName is the Name of the attribute in the assertion, such as
+	// http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress. It is
+	// the key of the list: one mapper per attribute name.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	AttributeName string `json:"attributeName"`
+
+	// UserProperty is the property of the user the value is read from, such as
+	// email, firstName, lastName or username.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	UserProperty string `json:"userProperty"`
+
+	// FriendlyName is the attribute's FriendlyName in the assertion. When
+	// omitted the attribute has none.
+	//
+	// +optional
+	// +kubebuilder:validation:MaxLength=255
+	FriendlyName string `json:"friendlyName,omitempty"`
+
+	// NameFormat is the attribute's NameFormat: Basic, URI Reference or
+	// Unspecified. When omitted it is Basic.
+	//
+	// +optional
+	NameFormat SAMLAttributeNameFormat `json:"nameFormat,omitempty"`
+}
+
+// SAMLSettings is the SAML configuration of a client of type saml. Each
+// setting is a Keycloak client attribute. When a setting is omitted the
+// reconciler converges the attribute to the default this type documents,
+// which is Keycloak's default for a new SAML client.
+type SAMLSettings struct {
+	// ClientSignatureRequired is whether Keycloak requires the service
+	// provider to sign its SAML requests, the client attribute
+	// saml.client.signature. When omitted it is true. Set it to false for a
+	// service provider that sends unsigned AuthnRequests.
+	//
+	// +optional
+	ClientSignatureRequired *bool `json:"clientSignatureRequired,omitempty"`
+
+	// SignDocuments is whether Keycloak signs the whole SAML response, the
+	// client attribute saml.server.signature. When omitted it is true.
+	//
+	// +optional
+	SignDocuments *bool `json:"signDocuments,omitempty"`
+
+	// SignAssertions is whether Keycloak signs the assertion inside the SAML
+	// response, the client attribute saml.assertion.signature. Default false.
+	//
+	// +optional
+	SignAssertions bool `json:"signAssertions,omitempty"`
+
+	// ForcePostBinding is whether Keycloak always answers with the HTTP-POST
+	// binding, the client attribute saml.force.post.binding. When omitted it
+	// is true.
+	//
+	// +optional
+	ForcePostBinding *bool `json:"forcePostBinding,omitempty"`
+
+	// NameIDFormat is the format of the subject's NameID, the client attribute
+	// saml_name_id_format: username, email, transient or persistent. When
+	// omitted it is username.
+	//
+	// +optional
+	NameIDFormat SAMLNameIDFormat `json:"nameIdFormat,omitempty"`
+
+	// Attributes lists properties of the user the reconciler writes into
+	// attributes of the assertion, each through a saml-user-property-mapper
+	// named holos:attribute:<attributeName>. The reconciler deletes a
+	// holos:attribute: mapper whose attribute name is not listed and leaves
+	// every other mapper alone. Default empty.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=attributeName
+	// +kubebuilder:validation:MaxItems=32
+	Attributes []SAMLAttribute `json:"attributes,omitempty"`
+
+	// GroupsAttribute is the Name of an assertion attribute that lists the
+	// user's groups, such as member_of. The reconciler ensures a
+	// saml-group-membership-mapper named holos:groups:<groupsAttribute>: one
+	// attribute with a value for each group, named by the group's name and
+	// not its full path, with NameFormat Basic. It deletes a holos:groups:
+	// mapper of any other name. When omitted the assertion lists no groups.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	GroupsAttribute string `json:"groupsAttribute,omitempty"`
+}
 
 // ClientSecretReference names where a confidential client's generated client
 // secret is delivered. The reconciler writes a generate-once, create-if-absent
@@ -77,7 +187,9 @@ type UserAttributeClaim struct {
 // ClientSpec defines the desired state of a Client: one project
 // OIDC client named by its URL, its redirect/web-origin configuration, the
 // client roles it defines, the group→groups-claim mapping (via client roles),
-// and — for a confidential client — where to deliver the generated secret.
+// and — for a confidential client — where to deliver the generated secret. A
+// client of type saml is a SAML client instead: spec.saml holds its SAML
+// settings and attributes, and the OIDC-only fields are refused.
 //
 // The group→groups-claim mechanism: because Keycloak's Group
 // Membership mapper cannot synthesize an arbitrary claim value from a path, a
@@ -85,8 +197,11 @@ type UserAttributeClaim struct {
 // oidc-usermodel-client-role-mapper emits the role name into the shared groups
 // claim (repo precedent in holos/components/keycloak/realm-config/buildplan.cue).
 //
-// +kubebuilder:validation:XValidation:rule="self.type == 'confidential' ? has(self.secretRef) : !has(self.secretRef)",message="secretRef is required for a confidential client and forbidden for a public client"
+// +kubebuilder:validation:XValidation:rule="self.type == 'confidential' ? has(self.secretRef) : !has(self.secretRef)",message="secretRef is required for a confidential client and forbidden for a public or saml client"
 // +kubebuilder:validation:XValidation:rule="self.type == 'confidential' || !has(self.serviceAccounts) || !self.serviceAccounts",message="serviceAccounts requires a confidential client"
+// +kubebuilder:validation:XValidation:rule="self.type == 'saml' || !has(self.saml)",message="saml requires type saml"
+// +kubebuilder:validation:XValidation:rule="self.type != 'saml' || (!has(self.standardFlow) && !has(self.accessTokenLifespan) && !has(self.serviceAccounts) && (!has(self.deviceAuthorizationGrant) || !self.deviceAuthorizationGrant) && (!has(self.ownAudience) || !self.ownAudience))",message="a saml client may not set standardFlow, deviceAuthorizationGrant, accessTokenLifespan, ownAudience or serviceAccounts"
+// +kubebuilder:validation:XValidation:rule="self.type != 'saml' || ((!has(self.webOrigins) || size(self.webOrigins) == 0) && (!has(self.clientRoles) || size(self.clientRoles) == 0) && (!has(self.audiences) || size(self.audiences) == 0) && (!has(self.userAttributeClaims) || size(self.userAttributeClaims) == 0))",message="a saml client may not set webOrigins, clientRoles, audiences or userAttributeClaims"
 type ClientSpec struct {
 	// ClientID is the Keycloak client ID, named by its URL (e.g.
 	// https://quay.example.com). It is immutable: it is the client's durable
@@ -97,12 +212,14 @@ type ClientSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="clientId is immutable"
 	ClientID string `json:"clientId"`
 
-	// Type is the OIDC client type, public or confidential. It is immutable: a
-	// public<->confidential transition would strand the per-client artifacts keyed
-	// to the prior type (a confidential->public edit would orphan the delivered
-	// client-secret Secret; a public->confidential edit would need a freshly
-	// generated secret and a redirect/PKCE re-evaluation), so the type is fixed for
-	// the client's life — recreate the resource to change it.
+	// Type is the client type: public or confidential for an OIDC client, or
+	// saml for a SAML client. It is immutable: a public<->confidential
+	// transition would strand the per-client artifacts keyed to the prior type
+	// (a confidential->public edit would orphan the delivered client-secret
+	// Secret; a public->confidential edit would need a freshly generated secret
+	// and a redirect/PKCE re-evaluation), and Keycloak does not change a
+	// client's protocol, so the type is fixed for the client's life — recreate
+	// the resource to change it.
 	//
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="type is immutable"
 	Type ClientType `json:"type"`
@@ -251,10 +368,17 @@ type ClientSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	UserAttributeClaims []UserAttributeClaim `json:"userAttributeClaims,omitempty"`
 
+	// SAML holds the settings of a client of type saml, and is forbidden for
+	// any other type. When omitted on a saml client every setting takes its
+	// default.
+	//
+	// +optional
+	SAML *SAMLSettings `json:"saml,omitempty"`
+
 	// SecretRef names where a confidential client's generated secret is delivered
 	// (a generate-once Secret in this resource's namespace). It is required for a
-	// confidential client and forbidden for a public client (a public client
-	// carries no secret) — enforced by a CEL validation on this spec, so the
+	// confidential client and forbidden for a public or saml client (neither
+	// carries a secret) — enforced by a CEL validation on this spec, so the
 	// type/secretRef pair is always consistent at admission.
 	//
 	// +optional
@@ -379,8 +503,8 @@ type ClientStatus struct {
 // +kubebuilder:printcolumn:name="Validated",type=date,priority=1,JSONPath=`.status.lastValidatedTime`
 
 // Client is the Schema for the clients API. It manages one
-// project OIDC client named by its URL and the group→groups-claim mapping via
-// client roles.
+// project OIDC or SAML client named by its URL and, for an OIDC client, the
+// group→groups-claim mapping via client roles.
 type Client struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

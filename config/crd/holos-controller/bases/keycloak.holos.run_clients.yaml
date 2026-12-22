@@ -39,8 +39,8 @@ spec:
       openAPIV3Schema:
         description: |-
           Client is the Schema for the clients API. It manages one
-          project OIDC client named by its URL and the group→groups-claim mapping via
-          client roles.
+          project OIDC or SAML client named by its URL and, for an OIDC client, the
+          group→groups-claim mapping via client roles.
         properties:
           apiVersion:
             description: |-
@@ -64,7 +64,9 @@ spec:
               ClientSpec defines the desired state of a Client: one project
               OIDC client named by its URL, its redirect/web-origin configuration, the
               client roles it defines, the group→groups-claim mapping (via client roles),
-              and — for a confidential client — where to deliver the generated secret.
+              and — for a confidential client — where to deliver the generated secret. A
+              client of type saml is a SAML client instead: spec.saml holds its SAML
+              settings and attributes, and the OIDC-only fields are refused.
 
               The group→groups-claim mechanism: because Keycloak's Group
               Membership mapper cannot synthesize an arbitrary claim value from a path, a
@@ -286,12 +288,115 @@ spec:
                   type: string
                 type: array
                 x-kubernetes-list-type: set
+              saml:
+                description: |-
+                  SAML holds the settings of a client of type saml, and is forbidden for
+                  any other type. When omitted on a saml client every setting takes its
+                  default.
+                properties:
+                  attributes:
+                    description: |-
+                      Attributes lists properties of the user the reconciler writes into
+                      attributes of the assertion, each through a saml-user-property-mapper
+                      named holos:attribute:<attributeName>. The reconciler deletes a
+                      holos:attribute: mapper whose attribute name is not listed and leaves
+                      every other mapper alone. Default empty.
+                    items:
+                      description: |-
+                        SAMLAttribute writes one property of the user into an attribute of the SAML
+                        assertion through a saml-user-property-mapper.
+                      properties:
+                        attributeName:
+                          description: |-
+                            AttributeName is the Name of the attribute in the assertion, such as
+                            http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress. It is
+                            the key of the list: one mapper per attribute name.
+                          maxLength: 200
+                          minLength: 1
+                          type: string
+                        friendlyName:
+                          description: |-
+                            FriendlyName is the attribute's FriendlyName in the assertion. When
+                            omitted the attribute has none.
+                          maxLength: 255
+                          type: string
+                        nameFormat:
+                          description: |-
+                            NameFormat is the attribute's NameFormat: Basic, URI Reference or
+                            Unspecified. When omitted it is Basic.
+                          enum:
+                          - Basic
+                          - URI Reference
+                          - Unspecified
+                          type: string
+                        userProperty:
+                          description: |-
+                            UserProperty is the property of the user the value is read from, such as
+                            email, firstName, lastName or username.
+                          maxLength: 255
+                          minLength: 1
+                          type: string
+                      required:
+                      - attributeName
+                      - userProperty
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - attributeName
+                    x-kubernetes-list-type: map
+                  clientSignatureRequired:
+                    description: |-
+                      ClientSignatureRequired is whether Keycloak requires the service
+                      provider to sign its SAML requests, the client attribute
+                      saml.client.signature. When omitted it is true. Set it to false for a
+                      service provider that sends unsigned AuthnRequests.
+                    type: boolean
+                  forcePostBinding:
+                    description: |-
+                      ForcePostBinding is whether Keycloak always answers with the HTTP-POST
+                      binding, the client attribute saml.force.post.binding. When omitted it
+                      is true.
+                    type: boolean
+                  groupsAttribute:
+                    description: |-
+                      GroupsAttribute is the Name of an assertion attribute that lists the
+                      user's groups, such as member_of. The reconciler ensures a
+                      saml-group-membership-mapper named holos:groups:<groupsAttribute>: one
+                      attribute with a value for each group, named by the group's name and
+                      not its full path, with NameFormat Basic. It deletes a holos:groups:
+                      mapper of any other name. When omitted the assertion lists no groups.
+                    maxLength: 200
+                    minLength: 1
+                    type: string
+                  nameIdFormat:
+                    description: |-
+                      NameIDFormat is the format of the subject's NameID, the client attribute
+                      saml_name_id_format: username, email, transient or persistent. When
+                      omitted it is username.
+                    enum:
+                    - username
+                    - email
+                    - transient
+                    - persistent
+                    type: string
+                  signAssertions:
+                    description: |-
+                      SignAssertions is whether Keycloak signs the assertion inside the SAML
+                      response, the client attribute saml.assertion.signature. Default false.
+                    type: boolean
+                  signDocuments:
+                    description: |-
+                      SignDocuments is whether Keycloak signs the whole SAML response, the
+                      client attribute saml.server.signature. When omitted it is true.
+                    type: boolean
+                type: object
               secretRef:
                 description: |-
                   SecretRef names where a confidential client's generated secret is delivered
                   (a generate-once Secret in this resource's namespace). It is required for a
-                  confidential client and forbidden for a public client (a public client
-                  carries no secret) — enforced by a CEL validation on this spec, so the
+                  confidential client and forbidden for a public or saml client (neither
+                  carries a secret) — enforced by a CEL validation on this spec, so the
                   type/secretRef pair is always consistent at admission.
                 properties:
                   key:
@@ -331,15 +436,18 @@ spec:
                 type: boolean
               type:
                 description: |-
-                  Type is the OIDC client type, public or confidential. It is immutable: a
-                  public<->confidential transition would strand the per-client artifacts keyed
-                  to the prior type (a confidential->public edit would orphan the delivered
-                  client-secret Secret; a public->confidential edit would need a freshly
-                  generated secret and a redirect/PKCE re-evaluation), so the type is fixed for
-                  the client's life — recreate the resource to change it.
+                  Type is the client type: public or confidential for an OIDC client, or
+                  saml for a SAML client. It is immutable: a public<->confidential
+                  transition would strand the per-client artifacts keyed to the prior type
+                  (a confidential->public edit would orphan the delivered client-secret
+                  Secret; a public->confidential edit would need a freshly generated secret
+                  and a redirect/PKCE re-evaluation), and Keycloak does not change a
+                  client's protocol, so the type is fixed for the client's life — recreate
+                  the resource to change it.
                 enum:
                 - public
                 - confidential
+                - saml
                 type: string
                 x-kubernetes-validations:
                 - message: type is immutable
@@ -408,10 +516,23 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: secretRef is required for a confidential client and forbidden
-                for a public client
+                for a public or saml client
               rule: 'self.type == ''confidential'' ? has(self.secretRef) : !has(self.secretRef)'
             - message: serviceAccounts requires a confidential client
               rule: self.type == 'confidential' || !has(self.serviceAccounts) || !self.serviceAccounts
+            - message: saml requires type saml
+              rule: self.type == 'saml' || !has(self.saml)
+            - message: a saml client may not set standardFlow, deviceAuthorizationGrant,
+                accessTokenLifespan, ownAudience or serviceAccounts
+              rule: self.type != 'saml' || (!has(self.standardFlow) && !has(self.accessTokenLifespan)
+                && !has(self.serviceAccounts) && (!has(self.deviceAuthorizationGrant)
+                || !self.deviceAuthorizationGrant) && (!has(self.ownAudience) || !self.ownAudience))
+            - message: a saml client may not set webOrigins, clientRoles, audiences
+                or userAttributeClaims
+              rule: self.type != 'saml' || ((!has(self.webOrigins) || size(self.webOrigins)
+                == 0) && (!has(self.clientRoles) || size(self.clientRoles) == 0) &&
+                (!has(self.audiences) || size(self.audiences) == 0) && (!has(self.userAttributeClaims)
+                || size(self.userAttributeClaims) == 0))
           status:
             description: |-
               ClientStatus defines the observed state of a Client, following

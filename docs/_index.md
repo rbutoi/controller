@@ -41,7 +41,7 @@ The [reference](api/_index.md) lists every field of each kind.
 | [GroupMembership](api/v1alpha1/groupmemberships.md) | `keycloak.holos.run` | The users and service accounts in one group. |
 | [GroupAttribute](api/v1alpha1/groupattributes.md) | `keycloak.holos.run` | One value in one attribute of a group, shared with other resources. |
 | [User](api/v1alpha1/users.md) | `keycloak.holos.run` | A Keycloak user. |
-| [Client](api/v1alpha1/clients.md) | `keycloak.holos.run` | A Keycloak OIDC client, its roles, mappers and secret. |
+| [Client](api/v1alpha1/clients.md) | `keycloak.holos.run` | A Keycloak OIDC or SAML client, its roles, mappers and secret. |
 | [Organization](api/v1alpha1/organizations.md) | `quay.holos.run` | A Quay organization and its robot accounts. |
 | [Repository](api/v1alpha1/repositories.md) | `quay.holos.run` | A Quay repository. |
 | [ReferenceGrant](api/v1alpha1/referencegrants.md) | `security.holos.run` | Which namespaces may refer to resources in this one. |

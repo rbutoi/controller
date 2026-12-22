@@ -5,8 +5,8 @@ title: Client
 ---
 
 Client is the Schema for the clients API. It manages one
-project OIDC client named by its URL and the group→groups-claim mapping via
-client roles.
+project OIDC or SAML client named by its URL and, for an OIDC client, the
+group→groups-claim mapping via client roles.
 
 | | |
 | --- | --- |
@@ -23,7 +23,7 @@ client roles.
 
 **Type:** `object`\
 **Required:** no\
-**Description:** ClientSpec defines the desired state of a Client: one project OIDC client named by its URL, its redirect/web-origin configuration, the client roles it defines, the group→groups-claim mapping (via client roles), and — for a confidential client — where to deliver the generated secret. The group→groups-claim mechanism: because Keycloak's Group Membership mapper cannot synthesize an arbitrary claim value from a path, a role group carries a client-role assignment (see ClientRoles) and the existing oidc-usermodel-client-role-mapper emits the role name into the shared groups claim (repo precedent in holos/components/keycloak/realm-config/buildplan.cue).
+**Description:** ClientSpec defines the desired state of a Client: one project OIDC client named by its URL, its redirect/web-origin configuration, the client roles it defines, the group→groups-claim mapping (via client roles), and — for a confidential client — where to deliver the generated secret. A client of type saml is a SAML client instead: spec.saml holds its SAML settings and attributes, and the OIDC-only fields are refused. The group→groups-claim mechanism: because Keycloak's Group Membership mapper cannot synthesize an arbitrary claim value from a path, a role group carries a client-role assignment (see ClientRoles) and the existing oidc-usermodel-client-role-mapper emits the role name into the shared groups claim (repo precedent in holos/components/keycloak/realm-config/buildplan.cue).
 
 ## `spec.accessTokenLifespan`
 
@@ -133,11 +133,83 @@ client roles.
 **Required:** no\
 **Description:** RedirectURIs are the allowed OAuth2 redirect URIs for the client.
 
+## `spec.saml`
+
+**Type:** `object`\
+**Required:** no\
+**Description:** SAML holds the settings of a client of type saml, and is forbidden for any other type. When omitted on a saml client every setting takes its default.
+
+## `spec.saml.attributes`
+
+**Type:** `[]object`\
+**Required:** no\
+**Description:** Attributes lists properties of the user the reconciler writes into attributes of the assertion, each through a saml-user-property-mapper named holos:attribute:&lt;attributeName&gt;. The reconciler deletes a holos:attribute: mapper whose attribute name is not listed and leaves every other mapper alone. Default empty.
+
+## `spec.saml.attributes[].attributeName`
+
+**Type:** `string`\
+**Required:** yes\
+**Description:** AttributeName is the Name of the attribute in the assertion, such as http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress. It is the key of the list: one mapper per attribute name.
+
+## `spec.saml.attributes[].friendlyName`
+
+**Type:** `string`\
+**Required:** no\
+**Description:** FriendlyName is the attribute's FriendlyName in the assertion. When omitted the attribute has none.
+
+## `spec.saml.attributes[].nameFormat`
+
+**Type:** `string`\
+**Required:** no\
+**Description:** NameFormat is the attribute's NameFormat: Basic, URI Reference or Unspecified. When omitted it is Basic. One of: `Basic`, `URI Reference`, `Unspecified`.
+
+## `spec.saml.attributes[].userProperty`
+
+**Type:** `string`\
+**Required:** yes\
+**Description:** UserProperty is the property of the user the value is read from, such as email, firstName, lastName or username.
+
+## `spec.saml.clientSignatureRequired`
+
+**Type:** `boolean`\
+**Required:** no\
+**Description:** ClientSignatureRequired is whether Keycloak requires the service provider to sign its SAML requests, the client attribute saml.client.signature. When omitted it is true. Set it to false for a service provider that sends unsigned AuthnRequests.
+
+## `spec.saml.forcePostBinding`
+
+**Type:** `boolean`\
+**Required:** no\
+**Description:** ForcePostBinding is whether Keycloak always answers with the HTTP-POST binding, the client attribute saml.force.post.binding. When omitted it is true.
+
+## `spec.saml.groupsAttribute`
+
+**Type:** `string`\
+**Required:** no\
+**Description:** GroupsAttribute is the Name of an assertion attribute that lists the user's groups, such as member_of. The reconciler ensures a saml-group-membership-mapper named holos:groups:&lt;groupsAttribute&gt;: one attribute with a value for each group, named by the group's name and not its full path, with NameFormat Basic. It deletes a holos:groups: mapper of any other name. When omitted the assertion lists no groups.
+
+## `spec.saml.nameIdFormat`
+
+**Type:** `string`\
+**Required:** no\
+**Description:** NameIDFormat is the format of the subject's NameID, the client attribute saml_name_id_format: username, email, transient or persistent. When omitted it is username. One of: `username`, `email`, `transient`, `persistent`.
+
+## `spec.saml.signAssertions`
+
+**Type:** `boolean`\
+**Required:** no\
+**Description:** SignAssertions is whether Keycloak signs the assertion inside the SAML response, the client attribute saml.assertion.signature. Default false.
+
+## `spec.saml.signDocuments`
+
+**Type:** `boolean`\
+**Required:** no\
+**Description:** SignDocuments is whether Keycloak signs the whole SAML response, the client attribute saml.server.signature. When omitted it is true.
+
 ## `spec.secretRef`
 
 **Type:** `object`\
 **Required:** no\
-**Description:** SecretRef names where a confidential client's generated secret is delivered (a generate-once Secret in this resource's namespace). It is required for a confidential client and forbidden for a public client (a public client carries no secret) — enforced by a CEL validation on this spec, so the type/secretRef pair is always consistent at admission.
+**Description:** SecretRef names where a confidential client's generated secret is delivered (a generate-once Secret in this resource's namespace). It is required for a confidential client and forbidden for a public or saml client (neither carries a secret) — enforced by a CEL validation on this spec, so the type/secretRef pair is always consistent at admission.
 
 ## `spec.secretRef.key`
 
@@ -167,7 +239,7 @@ client roles.
 
 **Type:** `string`\
 **Required:** yes\
-**Description:** Type is the OIDC client type, public or confidential. It is immutable: a public&lt;-&gt;confidential transition would strand the per-client artifacts keyed to the prior type (a confidential-&gt;public edit would orphan the delivered client-secret Secret; a public-&gt;confidential edit would need a freshly generated secret and a redirect/PKCE re-evaluation), so the type is fixed for the client's life — recreate the resource to change it. One of: `public`, `confidential`.
+**Description:** Type is the client type: public or confidential for an OIDC client, or saml for a SAML client. It is immutable: a public&lt;-&gt;confidential transition would strand the per-client artifacts keyed to the prior type (a confidential-&gt;public edit would orphan the delivered client-secret Secret; a public-&gt;confidential edit would need a freshly generated secret and a redirect/PKCE re-evaluation), and Keycloak does not change a client's protocol, so the type is fixed for the client's life — recreate the resource to change it. One of: `public`, `confidential`, `saml`.
 
 ## `spec.userAttributeClaims`
 
